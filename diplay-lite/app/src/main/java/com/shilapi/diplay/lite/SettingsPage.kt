@@ -117,7 +117,7 @@ class SettingsPage(private val activity: MainActivity) {
 
     private lateinit var cbNoCoalesce: CheckBox
 
-    private lateinit var cbVideoRehang: CheckBox
+    private lateinit var cbVideoTexture: CheckBox
 
     private lateinit var cbWiredKernelNcm: CheckBox
 
@@ -579,8 +579,8 @@ class SettingsPage(private val activity: MainActivity) {
         cbNoCoalesce = checkbox("视频帧不合并（实验，重连生效）")
         column.addView(cbNoCoalesce, block(bottom = dip(4)))
 
-        cbVideoRehang = checkbox("倒车黑屏修复：回前台重挂画面（实验，即时生效）")
-        column.addView(cbVideoRehang, block(bottom = dip(4)))
+        cbVideoTexture = checkbox("倒车黑屏修复：视频改用纹理渲染（实验，重开生效）")
+        column.addView(cbVideoTexture, block(bottom = dip(4)))
 
         cbLocationReport = checkbox("向 iPhone 上报位置（下次连接生效）")
         column.addView(cbLocationReport, block(bottom = dip(4)))
@@ -1392,7 +1392,7 @@ class SettingsPage(private val activity: MainActivity) {
 
         cbNoCoalesce.isChecked = config.videoNoCoalesce
 
-        cbVideoRehang.isChecked = config.videoRehangPlaceholder
+        cbVideoTexture.isChecked = config.videoTextureView
 
         cbWiredKernelNcm.isChecked = config.wiredKernelNcmExperiment
         cbWiredUserspaceNcm.isChecked = config.wiredUserspaceNcmExperiment
@@ -1494,7 +1494,7 @@ class SettingsPage(private val activity: MainActivity) {
 
                 videoNoCoalesce = cbNoCoalesce.isChecked,
 
-                videoRehangPlaceholder = cbVideoRehang.isChecked,
+                videoTextureView = cbVideoTexture.isChecked,
 
                 wiredKernelNcmExperiment = cbWiredKernelNcm.isChecked,
 

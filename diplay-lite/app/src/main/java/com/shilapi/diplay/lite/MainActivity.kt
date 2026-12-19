@@ -11,6 +11,7 @@ import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.graphics.SurfaceTexture
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.net.VpnService
@@ -24,8 +25,10 @@ import android.view.Choreographer
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.TextureView
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
@@ -70,9 +73,10 @@ class MainActivity : Activity() {
 
     private lateinit var video: SurfaceView
 
-    private var pausedAtElapsedMs = 0L
+    private var textureVideo: TextureView? = null
+    private var textureSurface: Surface? = null
 
-    private var videoPlaceholderRound = false
+    private var pausedAtElapsedMs = 0L
 
     private var rootView: FrameLayout? = null
 
@@ -472,13 +476,7 @@ class MainActivity : Activity() {
         val pausedForMs = if (pausedAtElapsedMs == 0L) 0L else SystemClock.elapsedRealtime() - pausedAtElapsedMs
         pausedAtElapsedMs = 0L
         logVideoSurface("resume", "pausedMs=$pausedForMs")
-
-        if (videoPlaceholderRound) {
-            videoPlaceholderRound = false
-            LiteLog.log("ui", "surface placeholder: returned pausedMs=$pausedForMs")
-        } else {
-            rehangVideoSurfaceIfNeeded(pausedForMs)
-        }
+        rehangVideoSurfaceIfNeeded(pausedForMs)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -498,26 +496,41 @@ class MainActivity : Activity() {
         pausedAtElapsedMs = SystemClock.elapsedRealtime()
     }
 
+    private fun activeVideoView(): View = textureVideo ?: video
+
     private fun logVideoSurface(stage: String, extra: String) {
-        if (!::video.isInitialized) {
+        val texture = textureVideo
+        if (texture == null && !::video.isInitialized) {
             LiteLog.log("ui", "surface stage=$stage video=uninitialized $extra")
             return
         }
-        val holder = video.holder
-        val valid = holder.surface?.isValid == true
-
-        val frame = holder.surfaceFrame
-        val frameText = if (frame == null || frame.width() <= 0 || frame.height() <= 0) {
-            "none"
+        val view: View = texture ?: video
+        val valid: Boolean
+        val frameText: String
+        if (texture != null) {
+            valid = textureSurface?.isValid == true
+            frameText = if (texture.width > 0 && texture.height > 0) {
+                "${texture.width}x${texture.height}"
+            } else {
+                "none"
+            }
         } else {
-            "${frame.width()}x${frame.height()}"
+            val holder = video.holder
+            valid = holder.surface?.isValid == true
+
+            val frame = holder.surfaceFrame
+            frameText = if (frame == null || frame.width() <= 0 || frame.height() <= 0) {
+                "none"
+            } else {
+                "${frame.width()}x${frame.height()}"
+            }
         }
         val sample = BandwidthMonitor.snapshots().lastOrNull()
         LiteLog.log(
             "ui",
             "surface stage=$stage valid=$valid frame=$frameText " +
-                "view=${video.width}x${video.height} vis=${visibilityLabel(video.visibility)} " +
-                "shown=${video.isShown} winVis=${visibilityLabel(video.windowVisibility)} " +
+                "view=${view.width}x${view.height} vis=${visibilityLabel(view.visibility)} " +
+                "shown=${view.isShown} winVis=${visibilityLabel(view.windowVisibility)} " +
                 "focus=${hasWindowFocus()} phase=${LiteState.phase.name} page=$page " +
                 "rx=${sample?.rx ?: -1f} vshow=${sample?.shown ?: -1f} $extra",
         )
@@ -531,25 +544,12 @@ class MainActivity : Activity() {
     }
 
     private fun rehangVideoSurfaceIfNeeded(pausedForMs: Long) {
+
         if (!::video.isInitialized) return
         if (LiteState.phase != LiteState.Phase.ACTIVE) return
         if (page != "home") return
         if (pausedForMs < VIDEO_REHANG_MIN_PAUSE_MS) return
         if (video.holder.surface?.isValid != true) return
-
-        if (LiteConfig.videoRehangPlaceholderOf(this)) {
-            videoPlaceholderRound = true
-            LiteLog.log("ui", "surface placeholder: launch pausedMs=$pausedForMs")
-            try {
-                startActivity(Intent(this, VideoRehangPlaceholderActivity::class.java))
-                @Suppress("DEPRECATION")
-                overridePendingTransition(0, 0)
-                return
-            } catch (error: Exception) {
-                videoPlaceholderRound = false
-                LiteLog.log("ui", "surface placeholder: launch failed ${error.javaClass.simpleName}")
-            }
-        }
         LiteLog.log("ui", "surface rehang: begin pausedMs=$pausedForMs")
         video.visibility = View.INVISIBLE
         video.post {
@@ -630,27 +630,34 @@ class MainActivity : Activity() {
         settingsPage = null
         settingsCachedRoot = null
 
+        textureSurface?.let {
+            LiteVideoBridge.updateSurface(null)
+            it.release()
+        }
+        textureSurface = null
+
         setVendorFullScreen(false)
         super.onDestroy()
     }
 
     private fun applyVideoFit(width: Int, height: Int) {
-        val parent = video.parent as? android.view.ViewGroup ?: return
+        val view = activeVideoView()
+        val parent = view.parent as? android.view.ViewGroup ?: return
 
         if (videoStretchMode) {
             if (lpIsFullMatch()) return
-            video.layoutParams = FrameLayout.LayoutParams(
+            view.layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
             )
-            video.requestLayout()
+            view.requestLayout()
             return
         }
         if (width <= 0 || height <= 0) {
             if (lpIsFullMatch()) return
-            video.layoutParams = FrameLayout.LayoutParams(
+            view.layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
             )
-            video.requestLayout()
+            view.requestLayout()
             return
         }
         val pw = parent.width
@@ -659,15 +666,15 @@ class MainActivity : Activity() {
         val scale = minOf(pw.toDouble() / width, ph.toDouble() / height)
         val fitW = Math.max(1, Math.round(width * scale).toInt())
         val fitH = Math.max(1, Math.round(height * scale).toInt())
-        val lp = video.layoutParams
+        val lp = view.layoutParams
         if (lp.width == fitW && lp.height == fitH) return
         lp.width = fitW
         lp.height = fitH
         if (parent is FrameLayout) {
             (lp as FrameLayout.LayoutParams).gravity = android.view.Gravity.CENTER
         }
-        video.layoutParams = lp
-        video.requestLayout()
+        view.layoutParams = lp
+        view.requestLayout()
         LiteLog.log(
             "ui",
             "视频等比适配 coded=${width}x${height} → view=${fitW}x${fitH} panel=${pw}x${ph}",
@@ -675,7 +682,7 @@ class MainActivity : Activity() {
     }
 
     private fun lpIsFullMatch(): Boolean {
-        val lp = video.layoutParams ?: return false
+        val lp = activeVideoView().layoutParams ?: return false
         return lp.width == FrameLayout.LayoutParams.MATCH_PARENT &&
             lp.height == FrameLayout.LayoutParams.MATCH_PARENT
     }
@@ -791,7 +798,7 @@ class MainActivity : Activity() {
             return
         }
         if (phase == LiteState.Phase.ACTIVE || phase == LiteState.Phase.CONNECTING) {
-            val root = video.parent as? FrameLayout
+            val root = activeVideoView().parent as? FrameLayout
             if (root != null) {
                 root.removeView(panel)
                 panel = homePanel()
@@ -818,7 +825,7 @@ class MainActivity : Activity() {
                     }
                 }
 
-                video.requestLayout()
+                activeVideoView().requestLayout()
                 setPanelVisible(panelVisible)
                 renderState()
             }
@@ -887,28 +894,67 @@ class MainActivity : Activity() {
         rootView?.let { return it }
         val root = FrameLayout(this).apply { background = ColorDrawable(Ui.BG) }
 
-        video = SurfaceView(this)
-        video.holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(holder: SurfaceHolder) {
-                LiteVideoBridge.updateSurface(holder.surface)
-                LiteLog.log("ui", "视频 Surface 就绪")
-            }
+        if (LiteConfig.videoTextureViewOf(this)) {
+            val texture = TextureView(this)
+            texture.isOpaque = true
+            texture.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
 
-            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                    surfaceTexture.setDefaultBufferSize(Math.max(1, width), Math.max(1, height))
+                    textureSurface?.release()
+                    val surface = Surface(surfaceTexture)
+                    textureSurface = surface
+                    LiteVideoBridge.updateSurface(surface)
+                    LiteLog.log("ui", "视频 Surface 就绪 texture=1 ${width}x$height")
+                }
 
-                logVideoSurface("changed", "format=$format size=${width}x$height")
-            }
+                override fun onSurfaceTextureSizeChanged(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
+                    surfaceTexture.setDefaultBufferSize(Math.max(1, width), Math.max(1, height))
+                    logVideoSurface("changed", "texture=1 size=${width}x$height")
+                }
 
-            override fun surfaceDestroyed(holder: SurfaceHolder) {
-                LiteVideoBridge.updateSurface(null)
-                LiteLog.log("ui", "视频 Surface 销毁")
+                override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
+
+                    LiteVideoBridge.updateSurface(null)
+                    textureSurface?.release()
+                    textureSurface = null
+                    LiteLog.log("ui", "视频 Surface 销毁 texture=1")
+                    return true
+                }
+
+                override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) {
+                }
             }
-        })
-        video.setOnTouchListener { _, event -> forwardTouch(event) }
-        root.addView(
-            video,
-            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
-        )
+            texture.setOnTouchListener { _, event -> forwardTouch(event) }
+            textureVideo = texture
+            root.addView(
+                texture,
+                FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
+            )
+        } else {
+            video = SurfaceView(this)
+            video.holder.addCallback(object : SurfaceHolder.Callback {
+                override fun surfaceCreated(holder: SurfaceHolder) {
+                    LiteVideoBridge.updateSurface(holder.surface)
+                    LiteLog.log("ui", "视频 Surface 就绪")
+                }
+
+                override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+
+                    logVideoSurface("changed", "format=$format size=${width}x$height")
+                }
+
+                override fun surfaceDestroyed(holder: SurfaceHolder) {
+                    LiteVideoBridge.updateSurface(null)
+                    LiteLog.log("ui", "视频 Surface 销毁")
+                }
+            })
+            video.setOnTouchListener { _, event -> forwardTouch(event) }
+            root.addView(
+                video,
+                FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
+            )
+        }
         setContentView(root)
         rootView = root
         return root
@@ -1038,7 +1084,7 @@ class MainActivity : Activity() {
         val root = ensureRenderRoot()
 
         for (index in root.childCount - 1 downTo 0) {
-            if (root.getChildAt(index) !== video) root.removeViewAt(index)
+            if (root.getChildAt(index) !== activeVideoView()) root.removeViewAt(index)
         }
 
         panel = when (page) {
@@ -1635,8 +1681,9 @@ class MainActivity : Activity() {
 
     private fun forwardTouch(event: MotionEvent): Boolean {
         val service = LiteSessionService.current ?: return false
-        val width = video.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
-        val height = video.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        val view = activeVideoView()
+        val width = view.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val height = view.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
         if (width <= 0 || height <= 0) return false
 
         val sticky = event.actionMasked != MotionEvent.ACTION_MOVE

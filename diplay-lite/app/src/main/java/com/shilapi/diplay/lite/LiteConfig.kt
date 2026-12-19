@@ -43,7 +43,7 @@ data class LiteConfig(
 
     val videoNoCoalesce: Boolean = true,
 
-    val videoRehangPlaceholder: Boolean = false,
+    val videoTextureView: Boolean = false,
 
     val micGainDb: Int = DEFAULT_MIC_GAIN_DB,
 
@@ -180,9 +180,9 @@ data class LiteConfig(
         fun usbBtDongleOf(context: Context): Boolean =
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("usb_bt_dongle", false)
 
-        fun videoRehangPlaceholderOf(context: Context): Boolean =
+        fun videoTextureViewOf(context: Context): Boolean =
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getBoolean("video_rehang_placeholder", false)
+                .getBoolean("video_texture_view", false)
 
         fun micGainDbOf(context: Context): Int =
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -268,7 +268,7 @@ data class LiteConfig(
 
                 videoNoCoalesce = prefs.getBoolean("video_no_coalesce", true),
 
-                videoRehangPlaceholder = prefs.getBoolean("video_rehang_placeholder", false),
+                videoTextureView = prefs.getBoolean("video_texture_view", false),
 
                 micGainDb = prefs.getInt("mic_gain_db", DEFAULT_MIC_GAIN_DB)
                     .coerceIn(MIN_MIC_GAIN_DB, MAX_MIC_GAIN_DB),
@@ -338,7 +338,7 @@ data class LiteConfig(
 
                 .putBoolean("video_no_coalesce", config.videoNoCoalesce)
 
-                .putBoolean("video_rehang_placeholder", config.videoRehangPlaceholder)
+                .putBoolean("video_texture_view", config.videoTextureView)
 
                 .putInt("mic_gain_db", config.micGainDb)
                 .putBoolean("usb_bt_dongle", config.usbBtDongle)

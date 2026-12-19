@@ -99,16 +99,6 @@
                 android:resource="@xml/usb_device_filter" />
         </activity>
 
-        <!-- vc346（EVAL-331-02 实验）：窗口级「隐藏→显示」占位页——仅在设置页「倒车黑屏修复」开关开启时
-             由 MainActivity 启动，约 250ms 自动 finish；不导出、无 intent-filter，其他车机不会触达。
-             不透明黑底 + behind 方向（跟随 MainActivity 方向，避免竖屏模式闪转）。 -->
-        <activity
-            android:name=".VideoRehangPlaceholderActivity"
-            android:exported="false"
-            android:excludeFromRecents="true"
-            android:screenOrientation="behind"
-            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" />
-
         <receiver
             android:name=".BootReceiver"
             android:exported="true">
