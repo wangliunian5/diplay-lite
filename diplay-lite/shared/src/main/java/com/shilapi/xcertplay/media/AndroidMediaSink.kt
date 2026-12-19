@@ -1290,6 +1290,14 @@ private class AudioRenderer(
     private var inputQueued = 0
     private var inputDropped = 0
     private var outputBuffers = 0
+
+    private var decoderSource = ""
+    private var aacProbeKind = 0
+    private var aacProbeStartNs = 0L
+    private var aacProbeInFrames = 0
+    private var aacProbeOutBytes = 0L
+    private var aacFallbackPending = false
+    private var aacFallbackReason = ""
     private var firstPcmLogged = false
     private val packetsReceived = AtomicInteger()
     private val packetsDropped = AtomicInteger()
@@ -1303,7 +1311,7 @@ private class AudioRenderer(
     private var bytesPerSecond = 0
 
     private val processLoad = ProcessLoadSampler()
-    private val bufferProgress = AudioBufferProgress(if (format.channels >= 2) 4 else 2)
+    private var bufferProgress = AudioBufferProgress(if (format.channels >= 2) 4 else 2)
     private var underrunsAtPlaybackStart = 0
     private var lastPcmWriteNs = 0L
     private var rebufferCount = 0
@@ -1414,6 +1422,12 @@ private class AudioRenderer(
                 queue.poll(AUDIO_POLL_MILLIS, TimeUnit.MILLISECONDS)?.let(::handle)
 
                 codec?.let(::drainCodec)
+
+                checkAacDecoderHealth()
+                if (aacFallbackPending) {
+                    aacFallbackPending = false
+                    performAacFallback()
+                }
                 maintainPlaybackBuffer()
                 logStatsIfDue()
             }
@@ -1436,7 +1450,7 @@ private class AudioRenderer(
         }
     }
 
-    private fun configureCodec(mime: String) {
+    private fun buildAudioMediaFormat(mime: String): MediaFormat {
         val mediaFormat = MediaFormat().apply {
             setString(MediaFormat.KEY_MIME, mime)
             setInteger(MediaFormat.KEY_SAMPLE_RATE, format.sampleRate)
@@ -1458,10 +1472,59 @@ private class AudioRenderer(
                     "csd0=${aacAudioSpecificConfig().toHexString()}",
             )
         }
-        codec = try {
+        return mediaFormat
+    }
+
+    private fun configureCodec(mime: String) {
+        val mediaFormat = buildAudioMediaFormat(mime)
+        if (mime != MediaFormat.MIMETYPE_AUDIO_AAC) {
+            codec = createVendorDecoder(mime, mediaFormat, attempt = 1)
+            return
+        }
+        val memoryName = SoftwareDecoderMemory.get(mime)
+        if (memoryName != null) {
+            val created = createNamedDecoder(memoryName, mime, mediaFormat)
+            if (created != null) {
+                codec = created
+                decoderSource = "remembered"
+                armAacProbe(AAC_PROBE_VERIFY)
+                report("Audio: decoder source=remembered mime=$mime name=$memoryName type=${format.payloadType}")
+                return
+            }
+            SoftwareDecoderMemory.clear(mime)
+            report("Audio: decoder memory dropped mime=$mime name=$memoryName（记忆组件不可用，回到厂商优先）")
+        }
+        var vendor = createVendorDecoder(mime, mediaFormat, attempt = 1)
+        if (vendor == null && running) {
+
+            try {
+                Thread.sleep(AAC_VENDOR_RETRY_DELAY_MS)
+            } catch (_: InterruptedException) {
+                return
+            }
+            if (running) vendor = createVendorDecoder(mime, mediaFormat, attempt = 2)
+        }
+        if (vendor != null) {
+            codec = vendor
+            decoderSource = "vendor"
+            armAacProbe(AAC_PROBE_VENDOR)
+            report(
+                "Audio: decoder source=vendor mime=$mime name=${codecName(vendor)} " +
+                    "type=${format.payloadType} probe=armed",
+            )
+            return
+        }
+        codec = fallbackToSoftware(mime, mediaFormat, reason = "exception")
+    }
+
+    private fun createVendorDecoder(mime: String, mediaFormat: MediaFormat, attempt: Int): MediaCodec? {
+        return try {
 
             if (!codecComponentExists(mime, encoder = false)) {
-                report("Audio: decoder absent，跳过创建 mime=$mime codec=${format.codec} type=${format.payloadType}（本机无该组件，创建会原生崩进程）")
+                report(
+                    "Audio: decoder absent，跳过创建 mime=$mime codec=${format.codec} " +
+                        "type=${format.payloadType} attempt=$attempt（本机无该组件，创建会原生崩进程）",
+                )
                 null
             } else {
                 report("Audio: creating decoder mime=$mime codec=${format.codec} type=${format.payloadType}")
@@ -1480,9 +1543,136 @@ private class AudioRenderer(
             }
         } catch (error: Exception) {
             Log.e(TAG, "audio decoder configuration failed mime=$mime | ${error.boundedTrace()}")
-            report("Audio: decoder unavailable mime=$mime codec=${format.codec} type=${format.payloadType}")
+            report(
+                "Audio: decoder unavailable mime=$mime codec=${format.codec} type=${format.payloadType} " +
+                    "attempt=$attempt failureClass=${error.javaClass.simpleName}",
+            )
             null
         }
+    }
+
+    private fun createNamedDecoder(name: String, mime: String, mediaFormat: MediaFormat): MediaCodec? {
+        report("Audio: creating named decoder mime=$mime name=$name type=${format.payloadType}")
+        return try {
+            val created = MediaCodec.createByCodecName(name)
+            try {
+                created.configure(mediaFormat, null, null, 0)
+                created.start()
+                created
+            } catch (error: Exception) {
+                runCatching { created.release() }
+                throw error
+            }
+        } catch (error: Exception) {
+            Log.e(TAG, "audio named decoder configuration failed name=$name mime=$mime | ${error.boundedTrace()}")
+            report(
+                "Audio: named decoder unavailable mime=$mime name=$name " +
+                    "failureClass=${error.javaClass.simpleName}",
+            )
+            null
+        }
+    }
+
+    private fun softwareDecoderCandidates(mime: String): List<String> {
+        val listed = decoderNamesFor(mime).filter(::isSoftwareDecoderName)
+        val ordered = LinkedHashSet<String>()
+        ordered.addAll(listed)
+        for (name in KNOWN_SOFTWARE_DECODERS[mime].orEmpty()) {
+            if (name !in ordered) ordered.add(name)
+        }
+        return ordered.filter { name ->
+            name in listed || codecNameDeclaredInRom(name) == true
+        }
+    }
+
+    private fun fallbackToSoftware(mime: String, mediaFormat: MediaFormat, reason: String): MediaCodec? {
+        val candidates = softwareDecoderCandidates(mime)
+        for (name in candidates) {
+            val created = createNamedDecoder(name, mime, mediaFormat) ?: continue
+            decoderSource = "software"
+            SoftwareDecoderMemory.remember(mime, name)
+            report(
+                "Audio: decoder fallback mime=$mime from=vendor to=$name source=software " +
+                    "reason=$reason candidates=$candidates",
+            )
+            armAacProbe(AAC_PROBE_VERIFY)
+            return created
+        }
+        report("Audio: decoder fallback failed mime=$mime from=vendor source=none reason=$reason candidates=$candidates")
+        decoderSource = ""
+        return null
+    }
+
+    private fun armAacProbe(kind: Int) {
+        aacProbeKind = kind
+        aacProbeStartNs = 0L
+        aacProbeInFrames = 0
+        aacProbeOutBytes = 0L
+    }
+
+    private fun checkAacDecoderHealth() {
+        val kind = aacProbeKind
+        if (kind == 0) return
+        val startNs = aacProbeStartNs
+        if (startNs == 0L) return
+        if (aacProbeInFrames < AAC_PROBE_MIN_FRAMES) return
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+        if (elapsedMs < AAC_PROBE_MIN_MS) return
+        val expected = bytesPerSecond.toLong() * elapsedMs / 1000L
+        val healthy = expected > 0L && aacProbeOutBytes * 2 >= expected
+        if (healthy) {
+            aacProbeKind = 0
+            val source = decoderSource
+            if (kind == AAC_PROBE_VENDOR) SoftwareDecoderMemory.clear(MediaFormat.MIMETYPE_AUDIO_AAC)
+            report(
+                "Audio: decoder confirmed mime=${MediaFormat.MIMETYPE_AUDIO_AAC} source=$source " +
+                    "probeMs=$elapsedMs outBytes=$aacProbeOutBytes inFrames=$aacProbeInFrames " +
+                    "ratePct=${if (expected > 0L) aacProbeOutBytes * 100 / expected else 0L}",
+            )
+            return
+        }
+        if (elapsedMs < AAC_PROBE_STALL_MS) return
+        aacProbeKind = 0
+        val reason = if (aacProbeOutBytes == 0L) "no-output" else "insufficient-output"
+        val detail = "reason=$reason probeMs=$elapsedMs outBytes=$aacProbeOutBytes inFrames=$aacProbeInFrames"
+        if (kind == AAC_PROBE_VENDOR) {
+            aacFallbackPending = true
+            aacFallbackReason = detail
+            report(
+                "Audio: decoder unhealthy mime=${MediaFormat.MIMETYPE_AUDIO_AAC} source=vendor " +
+                    "$detail -> fallback to software",
+            )
+        } else {
+            report(
+                "Audio: decoder unhealthy mime=${MediaFormat.MIMETYPE_AUDIO_AAC} source=$decoderSource " +
+                    "$detail（无进一步回落）",
+            )
+            if (decoderSource == "remembered") SoftwareDecoderMemory.clear(MediaFormat.MIMETYPE_AUDIO_AAC)
+        }
+    }
+
+    private fun performAacFallback() {
+        val reason = aacFallbackReason
+        aacFallbackReason = ""
+        val previous = codec
+        codec = null
+        if (previous != null) {
+            runCatching { previous.stop() }
+            runCatching { previous.release() }
+        }
+
+        track?.let { failed ->
+            runCatching { failed.pause() }
+            runCatching { failed.flush() }
+        }
+        playbackStarted = false
+        prebufferBytes = 0
+        fadeApplied = false
+        watermarkPauseNs = 0L
+        bufferProgress = AudioBufferProgress(if (format.channels >= 2) 4 else 2)
+        val mime = MediaFormat.MIMETYPE_AUDIO_AAC
+        val mediaFormat = buildAudioMediaFormat(mime)
+        codec = fallbackToSoftware(mime, mediaFormat, reason = reason)
     }
 
     private fun createTrack() {
@@ -1903,6 +2093,11 @@ private class AudioRenderer(
             input.put(payload, offset, length)
             codec.queueInputBuffer(index, 0, total, presentationTimeUs, 0)
             inputQueued++
+
+            if (aacProbeKind != 0) {
+                if (aacProbeStartNs == 0L) aacProbeStartNs = System.nanoTime()
+                aacProbeInFrames++
+            }
             if (!firstInputQueuedLogged) {
                 firstInputQueuedLogged = true
                 Log.i(
@@ -1929,6 +2124,8 @@ private class AudioRenderer(
                     val size = info.size
                     if (size > 0) {
                         outputBuffers++
+
+                        if (aacProbeKind != 0) aacProbeOutBytes += size.toLong()
                         if (outputBuffers == 1 || outputBuffers % DECODED_BUFFER_LOG_INTERVAL == 0) {
                             Log.i(
                                 TAG,
@@ -2180,6 +2377,13 @@ private class AudioRenderer(
         const val OPUS_CODEC_DELAY_NANOS = 6_500_000L
         const val OPUS_SEEK_PRE_ROLL_NANOS = 80_000_000L
         const val INPUT_TIMEOUT_US = 10_000L
+
+        const val AAC_PROBE_VENDOR = 1
+        const val AAC_PROBE_VERIFY = 2
+        const val AAC_PROBE_MIN_MS = 1_000L
+        const val AAC_PROBE_STALL_MS = 1_500L
+        const val AAC_PROBE_MIN_FRAMES = 20
+        const val AAC_VENDOR_RETRY_DELAY_MS = 250L
         const val AUDIO_POLL_MILLIS = 10L
         const val BUFFER_TAIL_WAIT_NS = 500_000_000L
 
@@ -2205,6 +2409,8 @@ private class AudioRenderer(
 }
 
 private const val UNKNOWN_CODEC_NAME = "unknown"
+
+private const val AAC_SOFTWARE_MEMORY_TTL_MS = 30 * 60 * 1000L
 
 private fun codecName(codec: MediaCodec): String =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR2) codec.name else UNKNOWN_CODEC_NAME
@@ -2343,6 +2549,11 @@ private fun canCreateCodec(name: String): Boolean = try {
 }
 
 private val KNOWN_SOFTWARE_DECODERS = mapOf(
+
+    MediaFormat.MIMETYPE_AUDIO_AAC to listOf(
+        "OMX.google.aac.decoder",
+        "c2.android.aac.decoder",
+    ),
     MediaFormat.MIMETYPE_VIDEO_AVC to listOf(
         "OMX.google.h264.decoder",
         "c2.android.avc.decoder",
@@ -2352,6 +2563,30 @@ private val KNOWN_SOFTWARE_DECODERS = mapOf(
         "c2.android.hevc.decoder",
     ),
 )
+
+private object SoftwareDecoderMemory {
+    private data class Entry(val name: String, val expiresAtMs: Long)
+    private val entries = ConcurrentHashMap<String, Entry>()
+
+    fun get(mime: String): String? {
+        val entry = entries[mime] ?: return null
+        val nowMs = System.nanoTime() / 1_000_000L
+        if (entry.expiresAtMs <= nowMs) {
+            entries.remove(mime, entry)
+            return null
+        }
+        return entry.name
+    }
+
+    fun remember(mime: String, name: String) {
+        val nowMs = System.nanoTime() / 1_000_000L
+        entries[mime] = Entry(name, nowMs + AAC_SOFTWARE_MEMORY_TTL_MS)
+    }
+
+    fun clear(mime: String) {
+        entries.remove(mime)
+    }
+}
 
 private val MEDIA_CODECS_XML_PATHS = listOf(
     "/system/etc/media_codecs.xml",
