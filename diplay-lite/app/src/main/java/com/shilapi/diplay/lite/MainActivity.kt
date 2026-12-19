@@ -72,6 +72,8 @@ class MainActivity : Activity() {
 
     private var pausedAtElapsedMs = 0L
 
+    private var videoPlaceholderRound = false
+
     private var rootView: FrameLayout? = null
 
     private var videoStretchMode = false
@@ -470,7 +472,13 @@ class MainActivity : Activity() {
         val pausedForMs = if (pausedAtElapsedMs == 0L) 0L else SystemClock.elapsedRealtime() - pausedAtElapsedMs
         pausedAtElapsedMs = 0L
         logVideoSurface("resume", "pausedMs=$pausedForMs")
-        rehangVideoSurfaceIfNeeded(pausedForMs)
+
+        if (videoPlaceholderRound) {
+            videoPlaceholderRound = false
+            LiteLog.log("ui", "surface placeholder: returned pausedMs=$pausedForMs")
+        } else {
+            rehangVideoSurfaceIfNeeded(pausedForMs)
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -528,6 +536,20 @@ class MainActivity : Activity() {
         if (page != "home") return
         if (pausedForMs < VIDEO_REHANG_MIN_PAUSE_MS) return
         if (video.holder.surface?.isValid != true) return
+
+        if (LiteConfig.videoRehangPlaceholderOf(this)) {
+            videoPlaceholderRound = true
+            LiteLog.log("ui", "surface placeholder: launch pausedMs=$pausedForMs")
+            try {
+                startActivity(Intent(this, VideoRehangPlaceholderActivity::class.java))
+                @Suppress("DEPRECATION")
+                overridePendingTransition(0, 0)
+                return
+            } catch (error: Exception) {
+                videoPlaceholderRound = false
+                LiteLog.log("ui", "surface placeholder: launch failed ${error.javaClass.simpleName}")
+            }
+        }
         LiteLog.log("ui", "surface rehang: begin pausedMs=$pausedForMs")
         video.visibility = View.INVISIBLE
         video.post {

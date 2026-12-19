@@ -20,8 +20,8 @@ android {
 
         targetSdk = 34
 
-        versionCode = 345
-        versionName = "1.7.7-vc345"
+        versionCode = 346
+        versionName = "1.7.8-vc346"
     }
 
     defaultConfig {
