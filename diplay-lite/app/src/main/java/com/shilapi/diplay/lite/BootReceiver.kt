@@ -287,15 +287,17 @@ internal object HotspotRecovery {
         val phase = LiteState.phase
         val code = LiteState.statusCode
         val inHotspotOff = code == LiteState.UiStateCode.S26
+
+        val activeButApOff = phase == LiteState.Phase.ACTIVE && wifi != null && apState == 11
         val deny = when {
 
             !cfg.bootAutoHotspot -> "not-opted-in"
 
             cfg.activeChannel != "car" -> "channel=${cfg.activeChannel}"
 
-            phase == LiteState.Phase.ACTIVE -> "session-active"
+            phase == LiteState.Phase.ACTIVE && !activeButApOff -> "session-active"
 
-            !inHotspotOff -> "not-hotspot-off"
+            !inHotspotOff && !activeButApOff -> "not-hotspot-off"
             wifi == null -> "no-wifi-manager"
 
             apState != 11 -> "ap-state=$apState"
@@ -309,6 +311,14 @@ internal object HotspotRecovery {
                     "code=${code.code} ap=$apState",
             )
             return
+        }
+        if (activeButApOff) {
+
+            LiteLog.log(
+                "boot",
+                "hotspot recovery allow source=$source reason=session-active-but-ap-off " +
+                    "phase=${phase.name} code=${code.code} ap=$apState",
+            )
         }
         val now = SystemClock.elapsedRealtime()
         var epoch = 0
@@ -379,6 +389,8 @@ internal object HotspotRecovery {
         val code = LiteState.statusCode
         val abort = when {
             cfg.activeChannel != "car" -> "channel=${cfg.activeChannel}"
+
+            phase == LiteState.Phase.ACTIVE && ap == 11 -> null
             phase == LiteState.Phase.ACTIVE -> "session-active"
             code != LiteState.UiStateCode.S26 -> "recovery-state-left(${code.code})"
             ap == 13 -> "already-enabled"

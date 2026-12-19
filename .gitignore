@@ -20,6 +20,10 @@ captures/
 # ndk-build 会在 jni/ 下产出 obj/，亦可能在 src/main/ 下产出 obj/，二者皆排除。
 diplay-lite/app/src/main/jni/obj/
 diplay-lite/app/src/main/obj/
+# vc332：lwIP 固定 commit 依赖由 scripts/prepare-lwip.py 恢复，不随仓提交
+diplay-lite/shared/src/main/jni/lwip/
+diplay-lite/shared/src/main/jni/obj/
+diplay-lite/shared/src/main/jni/libs/
 
 # Local agent working notes
 /agent_docs/

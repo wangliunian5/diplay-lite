@@ -323,7 +323,8 @@ class LiteSessionService : Service() {
         val relay = requestedChannel == "relay"
 
         val p2p = requestedChannel == "p2p"
-        if (usb) {
+
+        if (usb || p2p) {
 
         } else if (relay && config.relaySsid.isBlank()) {
             fail("当前是中继热点模式，未配置SSID，无法连接", LiteState.UiStateCode.S27)
@@ -332,8 +333,8 @@ class LiteSessionService : Service() {
             fail("当前是车机热点模式，未配置SSID，无法连接", LiteState.UiStateCode.S27)
             return
         }
-        val ssid = if (usb) "" else if (relay) config.relaySsid else config.ssid
-        val passphrase = if (usb) "" else if (relay) config.relayPassword else config.password
+        val ssid = if (usb || p2p) "" else if (relay) config.relaySsid else config.ssid
+        val passphrase = if (usb || p2p) "" else if (relay) config.relayPassword else config.password
         val security = if (usb) {
             ManualHotspotSecurity.OPEN
         } else if (relay) {
@@ -342,7 +343,7 @@ class LiteSessionService : Service() {
         } else {
             mapSecurity(config.security)
         }
-        if (!usb && security != ManualHotspotSecurity.OPEN && passphrase.length !in 8..63) {
+        if (!usb && !p2p && security != ManualHotspotSecurity.OPEN && passphrase.length !in 8..63) {
             fail("热点密码需 8-63 位（当前 ${passphrase.length} 位）", LiteState.UiStateCode.S27)
             return
         }

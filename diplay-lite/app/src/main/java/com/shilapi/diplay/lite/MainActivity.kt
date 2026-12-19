@@ -36,6 +36,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.shilapi.xcertplay.diag.AnchorLog
+import com.shilapi.xcertplay.media.BandwidthMonitor
 import com.shilapi.xcertplay.media.CarPlayTouchMapper
 import com.shilapi.xcertplay.usbbt.UsbBinderGate
 import com.shilapi.xcertplay.usbbt.UsbBtRetryPolicy
@@ -68,6 +69,8 @@ class MainActivity : Activity() {
     private var steeringPage: SteeringPage? = null
 
     private lateinit var video: SurfaceView
+
+    private var pausedAtElapsedMs = 0L
 
     private var rootView: FrameLayout? = null
 
@@ -463,6 +466,17 @@ class MainActivity : Activity() {
 
         HotspotRecovery.consumeWlanReturn(this)
         HotspotRecovery.requestAsync(this, "resume")
+
+        val pausedForMs = if (pausedAtElapsedMs == 0L) 0L else SystemClock.elapsedRealtime() - pausedAtElapsedMs
+        pausedAtElapsedMs = 0L
+        logVideoSurface("resume", "pausedMs=$pausedForMs")
+        rehangVideoSurfaceIfNeeded(pausedForMs)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        LiteLog.log("ui", "windowFocus hasFocus=$hasFocus")
+        logVideoSurface("focus", "hasFocus=$hasFocus")
     }
 
     override fun onPause() {
@@ -472,6 +486,56 @@ class MainActivity : Activity() {
         super.onPause()
         LiteLog.log("ui", "onPause")
         handler.removeCallbacks(refreshTask)
+
+        pausedAtElapsedMs = SystemClock.elapsedRealtime()
+    }
+
+    private fun logVideoSurface(stage: String, extra: String) {
+        if (!::video.isInitialized) {
+            LiteLog.log("ui", "surface stage=$stage video=uninitialized $extra")
+            return
+        }
+        val holder = video.holder
+        val valid = holder.surface?.isValid == true
+
+        val frame = holder.surfaceFrame
+        val frameText = if (frame == null || frame.width() <= 0 || frame.height() <= 0) {
+            "none"
+        } else {
+            "${frame.width()}x${frame.height()}"
+        }
+        val sample = BandwidthMonitor.snapshots().lastOrNull()
+        LiteLog.log(
+            "ui",
+            "surface stage=$stage valid=$valid frame=$frameText " +
+                "view=${video.width}x${video.height} vis=${visibilityLabel(video.visibility)} " +
+                "shown=${video.isShown} winVis=${visibilityLabel(video.windowVisibility)} " +
+                "focus=${hasWindowFocus()} phase=${LiteState.phase.name} page=$page " +
+                "rx=${sample?.rx ?: -1f} vshow=${sample?.shown ?: -1f} $extra",
+        )
+    }
+
+    private fun visibilityLabel(value: Int): String = when (value) {
+        View.VISIBLE -> "visible"
+        View.INVISIBLE -> "invisible"
+        View.GONE -> "gone"
+        else -> "v$value"
+    }
+
+    private fun rehangVideoSurfaceIfNeeded(pausedForMs: Long) {
+        if (!::video.isInitialized) return
+        if (LiteState.phase != LiteState.Phase.ACTIVE) return
+        if (page != "home") return
+        if (pausedForMs < VIDEO_REHANG_MIN_PAUSE_MS) return
+        if (video.holder.surface?.isValid != true) return
+        LiteLog.log("ui", "surface rehang: begin pausedMs=$pausedForMs")
+        video.visibility = View.INVISIBLE
+        video.post {
+            if (!::video.isInitialized) return@post
+            video.visibility = View.VISIBLE
+            LiteLog.log("ui", "surface rehang: done")
+            handler.postDelayed({ logVideoSurface("rehang", "pausedMs=$pausedForMs") }, 800L)
+        }
     }
 
     override fun onStop() {
@@ -808,7 +872,10 @@ class MainActivity : Activity() {
                 LiteLog.log("ui", "视频 Surface 就绪")
             }
 
-            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+
+                logVideoSurface("changed", "format=$format size=${width}x$height")
+            }
 
             override fun surfaceDestroyed(holder: SurfaceHolder) {
                 LiteVideoBridge.updateSurface(null)
@@ -2246,7 +2313,7 @@ class MainActivity : Activity() {
             phase == LiteState.Phase.CONNECTING &&
             coarse == LiteState.CoarseState.C2 &&
             wirelessWait &&
-            waitedSeconds >= 20L
+            waitedSeconds >= WAIT_HINT_SECONDS
         val cardBranch = when {
             failed -> "failed"
             waitPhone -> "wait-phone"
@@ -2300,7 +2367,8 @@ class MainActivity : Activity() {
                 hotspotJumpShowsInfo = waitPhone
                 if (cardBranch == "wait-phone" || cardBranch == "wait-hint") {
 
-                    errorActionButton.visibility = if (waitedSeconds >= 20L) View.VISIBLE else View.GONE
+                    errorActionButton.visibility =
+                        if (waitedSeconds >= WAIT_HINT_SECONDS) View.VISIBLE else View.GONE
                     errorActionButton.text = "重试"
                 } else if (hotspotWaiting) {
                     errorActionButton.visibility = View.GONE
@@ -2382,6 +2450,10 @@ class MainActivity : Activity() {
     }
 
     companion object {
+
+        private const val VIDEO_REHANG_MIN_PAUSE_MS = 1_000L
+
+        private const val WAIT_HINT_SECONDS = 50L
 
         private const val SESSION_PREFS = "diplay_lite_ui"
         private const val SESSION_CHANNEL_KEY = "session_channel"

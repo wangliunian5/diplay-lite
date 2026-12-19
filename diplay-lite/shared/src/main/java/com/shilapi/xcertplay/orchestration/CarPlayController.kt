@@ -2288,7 +2288,8 @@ class CarPlayController(
     private fun startWirelessHotspot(generation: Int): WirelessHotspotInfo {
 
         retainedHotspot?.let { (manager, info) ->
-            val addrValid = if (info.backend == WirelessHotspotBackend.MANUAL_HOTSPOT) {
+            val addrValid = if (info.backend == WirelessHotspotBackend.MANUAL_HOTSPOT ||
+                info.backend == WirelessHotspotBackend.WIFI_P2P) {
                 hotspotAddressValidity(info)
             } else {
                 "unknown"

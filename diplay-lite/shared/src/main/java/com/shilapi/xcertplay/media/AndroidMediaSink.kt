@@ -688,8 +688,13 @@ private class VideoDecoder(
         submittedFrameLogged = false
         if (next != null) {
 
-            val name = chosenName ?: codecName(next)
-            val src = chosenSrc ?: "none"
+            val probed = codecName(next)
+            val name = if (probed != UNKNOWN_CODEC_NAME) probed else (chosenName ?: probed)
+            val src = when {
+                probed != UNKNOWN_CODEC_NAME -> "exact"
+                chosenSrc != null -> chosenSrc
+                else -> "none"
+            }
             lastDecoderName = chosenName
             report("decoder=$name decoderSrc=$src mime=$mime size=${width}x$height")
             Log.i(
@@ -2199,8 +2204,10 @@ private class AudioRenderer(
     }
 }
 
+private const val UNKNOWN_CODEC_NAME = "unknown"
+
 private fun codecName(codec: MediaCodec): String =
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR2) codec.name else "unknown"
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR2) codec.name else UNKNOWN_CODEC_NAME
 
 private fun codecInputBuffer(codec: MediaCodec, index: Int): ByteBuffer? =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {

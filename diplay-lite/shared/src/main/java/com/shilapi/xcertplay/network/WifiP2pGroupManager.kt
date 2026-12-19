@@ -5,6 +5,7 @@ import android.annotation.TargetApi
 import android.content.Context
 import android.content.pm.PackageManager
 import android.location.LocationManager
+import android.net.wifi.ScanResult
 import android.net.wifi.SupplicantState
 import android.net.wifi.WifiManager
 import android.net.wifi.p2p.WifiP2pConfig
@@ -97,9 +98,15 @@ class WifiP2pGroupManager(
         try {
             val station = readStation()
             val stationFrequency = station.alignmentFrequency
-            val fiveGhz = checkPrerequisites(station)
+
+            val fiveGhz = checkPrerequisites(station) &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP
             if (!fiveGhz && preferredChannel == WifiP2pChannels.AUTO) {
-                diagnostic("Wi-Fi P2P 5 GHz skipped: the Wi-Fi chip reports no 5 GHz band")
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
+                    diagnostic("Wi-Fi P2P 5 GHz skipped: API<21 cannot report band support; 2.4 GHz first")
+                } else {
+                    diagnostic("Wi-Fi P2P 5 GHz skipped: the Wi-Fi chip reports no 5 GHz band")
+                }
             }
             val remembered = configurationMemory.read()
             val preferred = remembered?.takeIf {
@@ -131,18 +138,21 @@ class WifiP2pGroupManager(
             }
 
             val existing = requestGroupInfo(attempt, p2pChannel, REQUEST_POLL_NANOS, requireResponse = true)
-            diagnostic("Wi-Fi P2P existingGroup=${existing != null}")
+            diagnostic("Wi-Fi P2P existingGroup=${existing != null}" +
+                if (existing != null) " name=${existing.networkName ?: "unknown"} owner=${existing.isGroupOwner}" else "")
             if (existing != null) {
                 if (!P2pOwnership.canReclaim(existing.isGroupOwner, existing.networkName,
                         ownership.getString("owned_ssid", null), ssidPrefix)) {
-                    throw P2pResetRequiredException()
-                }
-                diagnostic("Wi-Fi P2P reclaiming retained owned group")
-                removeGroupBlocking(p2pChannel, existing.networkName)
-                val removalDeadline = minOf(deadlineNanos, deadlineAfter(REMOVE_GROUP_TIMEOUT_MILLIS))
-                while (requestGroupInfo(attempt, p2pChannel, REQUEST_POLL_NANOS, requireResponse = true) != null) {
-                    if (remainingNanos(removalDeadline) == 0L) throw IOException("Wi-Fi Direct reset did not finish")
-                    synchronized(stateLock) { waitNanos(TimeUnit.MILLISECONDS.toNanos(100)) }
+
+                    resetForeignGroup(attempt, p2pChannel, existing, deadlineNanos)
+                } else {
+                    diagnostic("Wi-Fi P2P reclaiming retained owned group")
+                    removeGroupBlocking(p2pChannel, existing.networkName)
+                    val removalDeadline = minOf(deadlineNanos, deadlineAfter(REMOVE_GROUP_TIMEOUT_MILLIS))
+                    while (requestGroupInfo(attempt, p2pChannel, REQUEST_POLL_NANOS, requireResponse = true) != null) {
+                        if (remainingNanos(removalDeadline) == 0L) throw IOException("Wi-Fi Direct reset did not finish")
+                        synchronized(stateLock) { waitNanos(TimeUnit.MILLISECONDS.toNanos(100)) }
+                    }
                 }
             }
 
@@ -524,14 +534,15 @@ class WifiP2pGroupManager(
                 continue
             }
 
+            val (bssid, bssidSource) = resolveGroupBssid(interfaceName, group)
+            diagnostic("Wi-Fi P2P bssid source=$bssidSource iface=$interfaceName")
             return WirelessHotspotInfo(
                 ssid = networkName,
                 passphrase = passphrase,
                 security = groupSecurity(group),
                 channel = channelNumber,
                 frequencyMHz = frequencyMHz,
-                bssid = interfaceHardwareAddress(interfaceName)
-                    ?: group.owner?.deviceAddress?.takeIf { it.isNotBlank() },
+                bssid = bssid,
                 interfaceName = interfaceName,
                 hostAddress = hostAddress,
                 bandLabel = band,
@@ -591,23 +602,111 @@ class WifiP2pGroupManager(
                 continue
             }
 
+            val (bssid, bssidSource) = resolveGroupBssid(interfaceName, group)
+            diagnostic("Wi-Fi P2P bssid source=$bssidSource iface=$interfaceName")
             val requestedChannel = creation.frequencyMHz
                 ?.let(WifiP2pLegacyChannels::operatingChannelFor) ?: UNKNOWN_CHANNEL
+
+            val observedFrequencyMHz = if (requestedChannel == UNKNOWN_CHANNEL) {
+
+                val scanBudgetMillis = (remainingNanos(deadlineNanos) / NANOS_PER_MILLISECOND)
+                    .coerceAtMost(2_000L)
+                observeLegacyGroupFrequency(interfaceName, networkName, bssid, scanBudgetMillis)
+            } else {
+                null
+            }
+            val observedChannel = observedFrequencyMHz?.let(::wifiFrequencyMhzToChannel)
+            val channel = observedChannel ?: requestedChannel
             return WirelessHotspotInfo(
                 ssid = networkName,
                 passphrase = passphrase,
                 security = groupSecurity(group),
-                channel = requestedChannel,
-                frequencyMHz = creation.frequencyMHz,
-                bssid = interfaceHardwareAddress(interfaceName)
-                    ?: group.owner?.deviceAddress?.takeIf { it.isNotBlank() },
+                channel = channel,
+                frequencyMHz = observedFrequencyMHz ?: creation.frequencyMHz,
+                bssid = bssid,
                 interfaceName = interfaceName,
                 hostAddress = hostAddress,
-                bandLabel = if (requestedChannel == UNKNOWN_CHANNEL) "Auto"
-                    else WifiP2pLegacyChannels.bandLabelFor(requestedChannel),
+                bandLabel = when {
+                    observedChannel != null -> if (observedChannel in 1..14) "2.4 GHz" else "5 GHz"
+                    requestedChannel == UNKNOWN_CHANNEL -> "Auto"
+                    else -> WifiP2pLegacyChannels.bandLabelFor(requestedChannel)
+                },
                 backend = WirelessHotspotBackend.WIFI_P2P,
+                channelSource = if (observedChannel != null) "scan" else "unknown",
+                frequencySource = if (observedFrequencyMHz != null) "scan" else "unlabeled",
             )
         }
+    }
+
+    private fun observeLegacyGroupFrequency(
+        interfaceName: String,
+        networkName: String,
+        bssid: String?,
+        budgetMillis: Long,
+    ): Int? {
+        val wifi = wifiManager() ?: run {
+            diagnostic("Wi-Fi P2P legacy channel unknown: WifiManager unavailable")
+            return null
+        }
+        val mac = bssid?.takeIf { it.isNotBlank() } ?: interfaceHardwareAddress(interfaceName)
+        fun scanResults(): List<ScanResult>? = try {
+            wifi.scanResults
+        } catch (failure: Throwable) {
+            diagnostic("Wi-Fi P2P legacy channel scan results failed failureClass=${failure.javaClass.simpleName}")
+            null
+        }
+        fun matches(result: ScanResult): Boolean =
+            (mac != null && result.BSSID.equals(mac, ignoreCase = true)) ||
+                result.SSID == networkName
+        var results = scanResults()
+        if (results?.none(::matches) != false && budgetMillis >= 300L) {
+            val started = try {
+                wifi.startScan()
+            } catch (failure: Throwable) {
+                diagnostic("Wi-Fi P2P legacy channel startScan failed failureClass=${failure.javaClass.simpleName}")
+                false
+            }
+            if (!started) diagnostic("Wi-Fi P2P legacy channel startScan rejected")
+            if (started) {
+                val deadline = System.nanoTime() + budgetMillis * NANOS_PER_MILLISECOND
+                while (System.nanoTime() < deadline) {
+                    try {
+                        Thread.sleep(250)
+                    } catch (interrupted: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                    results = scanResults() ?: break
+                    if (results.any(::matches)) break
+                }
+            }
+        }
+        val hit = results?.firstOrNull(::matches)
+        if (hit == null) {
+            diagnostic(
+                "Wi-Fi P2P legacy channel unknown: no scan hit for bssid=${mac ?: "unknown"} " +
+                    "ssidLen=${networkName.length} budgetMs=$budgetMillis"
+            )
+            return null
+        }
+        val frequencyMHz = scanResultFrequencyMhz(hit)
+        if (frequencyMHz == null) {
+            diagnostic("Wi-Fi P2P legacy channel unknown: scan hit without frequency")
+            return null
+        }
+        diagnostic("Wi-Fi P2P legacy channel observed by scan: frequencyMHz=$frequencyMHz")
+        return frequencyMHz
+    }
+
+    private fun scanResultFrequencyMhz(result: ScanResult): Int? {
+        val frequency = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            runCatching { result.frequency }.getOrDefault(0)
+        } else {
+            runCatching {
+                ScanResult::class.java.getField("frequency").getInt(result)
+            }.getOrDefault(0)
+        }
+        return frequency.takeIf { it > 0 }
     }
 
     private fun legacyGroupInterface(group: WifiP2pGroup): String? =
@@ -755,11 +854,24 @@ class WifiP2pGroupManager(
         return !(wifiEnabled == true && fiveGhzSupported == false)
     }
 
+    private fun isPlaceholderHardwareAddress(address: String): Boolean =
+        address.equals("02:00:00:00:00:00", ignoreCase = true) ||
+            address.equals("00:00:00:00:00:00", ignoreCase = true)
+
+    private fun resolveGroupBssid(interfaceName: String, group: WifiP2pGroup): Pair<String?, String> {
+        interfaceHardwareAddress(interfaceName)?.let { return it to "interface" }
+        HotspotInterfaceBssid.read(interfaceName)?.let { return it to "eui64" }
+        val owner = group.owner?.deviceAddress
+            ?.takeIf { it.isNotBlank() && !isPlaceholderHardwareAddress(it) }
+        return if (owner != null) owner to "owner" else null to "none"
+    }
+
     private fun interfaceHardwareAddress(interfaceName: String): String? =
         networkInterface(interfaceName)
             ?.hardwareAddress
             ?.takeIf { it.isNotEmpty() }
             ?.joinToString(":") { byte -> "%02x".format(byte.toInt() and 0xff) }
+            ?.takeUnless(::isPlaceholderHardwareAddress)
 
     private fun networkInterface(interfaceName: String): NetworkInterface? = try {
         NetworkInterface.getByName(interfaceName)
@@ -818,6 +930,46 @@ class WifiP2pGroupManager(
             failedChannel?.closeCompat()
         }
         failedThread?.quitCompat()
+    }
+
+    private fun resetForeignGroup(
+        attempt: StartAttempt,
+        channel: WifiP2pManager.Channel,
+        existing: WifiP2pGroup,
+        deadlineNanos: Long,
+    ) {
+        diagnostic("Wi-Fi P2P foreign group reset begin name=${existing.networkName ?: "unknown"} owner=${existing.isGroupOwner}")
+        val latch = CountDownLatch(1)
+        var rejectedReason: Int? = null
+        try {
+            p2pManager.removeGroup(channel, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    latch.countDown()
+                }
+
+                override fun onFailure(reason: Int) {
+                    rejectedReason = reason
+                    latch.countDown()
+                }
+            })
+        } catch (failure: RuntimeException) {
+            Log.w(TAG, "Wi-Fi P2P foreign reset removeGroup could not be issued", failure)
+            throw IOException("Wi-Fi Direct reset could not be issued: ${failure.javaClass.simpleName}", failure)
+        }
+        await(latch, TimeUnit.MILLISECONDS.toNanos(REMOVE_GROUP_TIMEOUT_MILLIS))
+        rejectedReason?.let { reason ->
+            diagnostic("Wi-Fi P2P foreign group reset rejected code=$reason reason=${failureReason(reason)}")
+            throw IOException("Wi-Fi Direct reset rejected: ${failureReason(reason)} (code=$reason)")
+        }
+        val removalDeadline = minOf(deadlineNanos, deadlineAfter(REMOVE_GROUP_TIMEOUT_MILLIS))
+        while (requestGroupInfo(attempt, channel, REQUEST_POLL_NANOS, requireResponse = true) != null) {
+            if (remainingNanos(removalDeadline) == 0L) {
+                diagnostic("Wi-Fi P2P foreign group reset failed: existing group still present")
+                throw IOException("Wi-Fi Direct reset did not finish: existing group still present")
+            }
+            synchronized(stateLock) { waitNanos(TimeUnit.MILLISECONDS.toNanos(100)) }
+        }
+        diagnostic("Wi-Fi P2P foreign group reset done; continuing to create group")
     }
 
     private fun removeGroupBlocking(channel: WifiP2pManager.Channel, expectedName: String? = observedCreatedName ?: requestedName) {
